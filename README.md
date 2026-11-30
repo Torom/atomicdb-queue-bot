@@ -181,6 +181,7 @@ You can anchor the search at any line or defense variation:
 | `--margin-cp` | `0` | Centipawn tolerance for near-ties (`0` = strictly best move in `target` mode; `10` in `margin` mode) |
 | `--defender-branching`| `2` | Max defensive moves per AND node (`2` [default], `0` = unlimited) |
 | `--max-depth` | `0` | Max search depth in plies (`0` = unlimited) |
+| `--max-no-progress` | `100` | Max plies without capture or pawn move before pruning / progress recovery (`0` = disabled) |
 | `--max-leaves` | `0` | Max leaves to queue per cycle (`0` = unlimited) |
 | `--breaker-max-leaves` | `32` | Max leaves to queue per breaker pass in `target` mode (`0` = unlimited) |
 | `--max-queries` | `0` | Max API queries per cycle (`0` = unlimited) |

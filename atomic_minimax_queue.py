@@ -1000,7 +1000,8 @@ class MinimaxFrontierExplorer:
             no_progress_events=no_progress_events,
             on_leaf=on_leaf,
             on_leaves=on_leaves,
-            max_leaves_limit=self.max_leaves
+            max_leaves_limit=self.max_leaves,
+            log_first_defender_split=True,
         )
 
         # 50-move / Non-Progress Recovery:
@@ -1146,23 +1147,27 @@ class MinimaxFrontierExplorer:
         no_progress_events: List[Tuple[int, int, List[str], bool]],
         on_leaf: Optional[Callable[[LeafCandidate], None]] = None,
         on_leaves: Optional[Callable[[List[LeafCandidate]], None]] = None,
-        max_leaves_limit: int = 0
+        max_leaves_limit: int = 0,
+        log_first_defender_split: bool = False,
     ) -> Tuple[List[LeafCandidate], Optional[int], bool]:
         """Executes priority-queue minimax traversal from initial_nodes and returns discovered leaves."""
         attacker_parity = 0 if attacker_stm == root_stm else 1
         leaves: List[LeafCandidate] = []
-        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...]]] = []
+        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...], int]] = []
         push_seq = 0
+        pv_below_target = False
+        pv_end_fallback_leaf: Optional[LeafCandidate] = None
 
         def _push_frontier(
             item: Tuple[float, int, List[str], Set[str], str, bool, int, int, str],
             tokens: Tuple[dict, ...],
+            node_branch_depth: int = 0,
         ) -> None:
             nonlocal push_seq
             for tok in tokens:
                 tok['open_nodes'] += 1
             push_seq += 1
-            heappush(frontier, (*item, push_seq, tokens))
+            heappush(frontier, (*item, push_seq, tokens, node_branch_depth))
 
         def _mark_tokens_work(tokens: Tuple[dict, ...]) -> None:
             for tok in tokens:
@@ -1190,13 +1195,15 @@ class MinimaxFrontierExplorer:
             last_progress_depth: int,
             parent_fen_str: str,
             branch_tokens: Tuple[dict, ...],
+            branch_depth: int,
         ) -> None:
-            nonlocal effective_min_score, min_score_initialized
+            nonlocal effective_min_score, min_score_initialized, pv_below_target, pv_end_fallback_leaf
 
             if self.max_depth > 0 and depth > self.max_depth:
                 return
 
             if depth > 0 and self._is_no_progress_draw_active(effective_min_score) and no_progress_plies >= self.max_no_progress:
+                _mark_tokens_work(branch_tokens)
                 return
 
             if fen in visited_nodes:
@@ -1235,6 +1242,11 @@ class MinimaxFrontierExplorer:
             best_move = data.get('best_move')
             node_score = data.get('score')
 
+            if is_pv and self.strategy == "target" and self.target_score is not None:
+                att_pv_score = _to_attacker_pov(node_score, stm, attacker_stm)
+                if att_pv_score is None or att_pv_score < self.target_score:
+                    pv_below_target = True
+
             if not min_score_initialized and depth == 0:
                 min_score_initialized = True
                 att_root_score = _to_attacker_pov(node_score, stm, attacker_stm)
@@ -1270,10 +1282,22 @@ class MinimaxFrontierExplorer:
                         # Bottleneck search: We only queue leaves that prevent us from achieving target!
                         # If the leaf score already suffices for target (Attacker >= target), do not queue!
                         # 1. Attacker (stm == attacker_stm): Attacker score is node_score
-                        if stm == attacker_stm and node_score >= self.target_score:
-                            return
                         # 2. Defender (stm != attacker_stm): Attacker score is -node_score (>= target iff node_score <= -target)
-                        if stm != attacker_stm and node_score <= -self.target_score:
+                        leaf_meets_target = (
+                            (stm == attacker_stm and node_score >= self.target_score)
+                            or (stm != attacker_stm and node_score <= -self.target_score)
+                        )
+                        if leaf_meets_target:
+                            if is_pv and pv_below_target and pv_end_fallback_leaf is None and fen not in seen_leaves:
+                                pv_end_fallback_leaf = LeafCandidate(
+                                    fen=fen,
+                                    path=path,
+                                    depth=depth,
+                                    score=node_score,
+                                    reason='zero_visits',
+                                    parent_fen=parent_fen_str or None,
+                                    priority=priority,
+                                )
                             return
 
                 if fen not in seen_leaves:
@@ -1327,11 +1351,9 @@ class MinimaxFrontierExplorer:
                     bm_san = move_to_san(board, best_move)
                     move_num = 1 + (depth + (1 if root_stm == 'b' else 0)) // 2
                     logger.info(
-                        f"Preferring 50-move progress move '{sm_san}' over non-progress "
-                        f"best_move '{bm_san}' at move {move_num} (score {format_pawns(sm.get('score'))})."
+                        f"Progress move '{sm_san}' over '{bm_san}' at move {move_num} (score {format_pawns(sm.get('score'))})."
                         if sm.get('score') is not None else
-                        f"Preferring 50-move progress move '{sm_san}' over non-progress "
-                        f"best_move '{bm_san}' at move {move_num}."
+                        f"Progress move '{sm_san}' over '{bm_san}' at move {move_num}."
                     )
                     break
 
@@ -1381,6 +1403,7 @@ class MinimaxFrontierExplorer:
                         f"No-progress limit ({self.max_no_progress} plies) reached at depth {depth} "
                         f"(since ply {last_progress_depth}) -> branch treated as 50-move draw."
                     )
+                    _mark_tokens_work(branch_tokens)
                     return
 
             # If ALL selected moves lead to a repetition (draw):
@@ -1391,6 +1414,7 @@ class MinimaxFrontierExplorer:
                         f"(since ply {last_progress_depth}) -> deferred to progress recovery."
                     )
                     no_progress_events.append((depth, last_progress_depth, path, is_pv))
+                    _mark_tokens_work(branch_tokens)
                     return
 
                 target_is_non_positive = (
@@ -1412,6 +1436,7 @@ class MinimaxFrontierExplorer:
                         for p_len in range(len(path) - 1, max(0, len(path) - 16), -1):
                             if p_len % 2 == attacker_parity:
                                 cycle_attacker_events.append((p_len, path[:p_len]))
+                    _mark_tokens_work(branch_tokens)
                     return
 
                 if target_is_non_positive:
@@ -1572,6 +1597,7 @@ class MinimaxFrontierExplorer:
                 allow_primary_pv_flag: bool = True,
                 attach_and_token: bool = False,
             ) -> str:
+                nonlocal pv_end_fallback_leaf
                 uci = m['uci']
                 move_visits = self._resolve_effective_visits(m, child_fen)
                 move_score = m.get('score')
@@ -1603,7 +1629,12 @@ class MinimaxFrontierExplorer:
                 pv_bonus = -10000.0 if child_is_pv else 0.0
                 visit_bonus = -min(move_visits, 50) * 2.0
                 score_bonus = -move_score / 10.0 if move_score is not None else 0.0
-                child_priority = (-new_depth * 1000.0) + bm_bonus + pv_bonus + visit_bonus + score_bonus
+                child_branch_depth = branch_depth if is_primary_pv else new_depth
+                child_priority = (
+                    (child_branch_depth * 1_000_000.0)
+                    + (-new_depth * 1000.0)
+                    + bm_bonus + pv_bonus + visit_bonus + score_bonus
+                )
 
                 if move_visits == 0 and child_fen not in self.known_analyzed_fens:
                     # Child has never been analyzed -> leaf node!
@@ -1615,23 +1646,49 @@ class MinimaxFrontierExplorer:
                         # and this is the parent's unconfirmed best_move (visits == 0), we must search it so the
                         # server updates the parent/root score!
                         # Note: The margin_cp only applies on the way down the tree (in _select_moves), not to leaves!
+                        pruned_by_target = False
                         if stm != attacker_stm and move_score <= -self.target_score:
                             if not (
                                 is_primary_pv
                                 and (node_score is None or node_score > -self.target_score)
                             ):
-                                return 'filtered'
+                                pruned_by_target = True
 
                         # 2. Attacker (stm == attacker_stm) made the move to this leaf: Attacker score is move_score.
                         # Only prune a move that meets target if this parent node already accepts >= target_score
                         # in its own score; otherwise the server vetoed the unsearched claim (borrowed or walked
                         # with quality=0), so it MUST be searched to lift the parent/root score to the target!
                         if (
-                            stm == attacker_stm
+                            not pruned_by_target
+                            and stm == attacker_stm
                             and node_score is not None
                             and node_score >= self.target_score
                             and move_score >= self.target_score
                         ):
+                            pruned_by_target = True
+
+                        if pruned_by_target:
+                            if (
+                                child_is_pv
+                                and pv_below_target
+                                and pv_end_fallback_leaf is None
+                                and child_fen not in seen_leaves
+                            ):
+                                if m.get('_is_cycle_exit'):
+                                    fb_reason = 'cycle_exit'
+                                elif is_borrowed:
+                                    fb_reason = 'borrowed_top_move' if (best_move and uci == best_move) else 'borrowed_value'
+                                else:
+                                    fb_reason = 'child_zero_visits'
+                                pv_end_fallback_leaf = LeafCandidate(
+                                    fen=child_fen,
+                                    path=new_path,
+                                    depth=new_depth,
+                                    score=move_score,
+                                    reason=fb_reason,
+                                    parent_fen=fen,
+                                    priority=child_priority,
+                                )
                             return 'filtered'
 
                     if child_fen not in seen_leaves:
@@ -1675,6 +1732,7 @@ class MinimaxFrontierExplorer:
                     _push_frontier(
                         (child_priority, new_depth, new_path, new_path_fens, child_fen, child_is_pv, new_no_progress, new_last_prog_depth, fen),
                         child_tokens,
+                        child_branch_depth,
                     )
                     return 'pushed_visited' if move_visits > 0 else 'pushed_known'
 
@@ -1728,7 +1786,7 @@ class MinimaxFrontierExplorer:
                     break
 
         for node in initial_nodes:
-            _push_frontier(node, ())
+            _push_frontier(node, (), 0)
 
         last_logged_query = self.client.query_count
         while frontier:
@@ -1749,14 +1807,67 @@ class MinimaxFrontierExplorer:
                     f"Open nodes: {len(frontier)}"
                 )
 
-            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens = heappop(frontier)
+            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens, branch_depth = heappop(frontier)
             try:
                 _step_node(
                     priority, depth, path, path_fens, fen, is_pv,
-                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens,
+                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens, branch_depth,
                 )
             finally:
                 _release_tokens(branch_tokens)
+
+        if (
+            pv_end_fallback_leaf is not None
+            and not any(l.fen not in self.known_analyzed_fens for l in leaves)
+            and not no_progress_events
+            and not cycle_attacker_events
+        ):
+            logger.info(
+                f"PV below target with no open leaves -> queuing PV-end leaf "
+                f"(depth {pv_end_fallback_leaf.depth}, {pv_end_fallback_leaf.reason})."
+            )
+            seen_leaves.add(pv_end_fallback_leaf.fen)
+            leaves.append(pv_end_fallback_leaf)
+            self._emit_leaves([pv_end_fallback_leaf], on_leaf, on_leaves)
+
+        if log_first_defender_split and self.strategy == "target":
+            defender_name = "Black" if attacker_stm == 'w' else "White"
+            confirmed_leaves = [l for l in leaves if l.fen not in self.known_analyzed_fens]
+            splits_by_depth_prefix: Dict[Tuple[int, Tuple[str, ...]], List[str]] = {}
+            for l in confirmed_leaves:
+                for d in range(len(l.path)):
+                    if d % 2 != attacker_parity:
+                        key_dp = (d, tuple(l.path[:d]))
+                        mv_list = splits_by_depth_prefix.setdefault(key_dp, [])
+                        mv_uci = l.path[d]
+                        if mv_uci not in mv_list:
+                            mv_list.append(mv_uci)
+            multi_splits = [
+                (d, prefix, mv_list)
+                for (d, prefix), mv_list in splits_by_depth_prefix.items()
+                if len(mv_list) >= 2
+            ]
+            if multi_splits:
+                multi_splits.sort(key=lambda item: item[0])
+                split_depth, split_prefix, split_ucis = multi_splits[0]
+                move_num = 1 + (split_depth + (1 if root_stm == 'b' else 0)) // 2
+                try:
+                    if initial_nodes:
+                        b_split, _, _ = replay_path(initial_nodes[0][4], list(split_prefix))
+                        split_labels = [move_to_san(b_split, u) for u in split_ucis[:5]]
+                    else:
+                        split_labels = list(split_ucis[:5])
+                except Exception:
+                    split_labels = list(split_ucis[:5])
+                preview_sans = ", ".join(split_labels)
+                if len(split_ucis) > 5:
+                    preview_sans += ", ..."
+                logger.info(
+                    f"First confirmed {defender_name} split in target: depth {split_depth} plies "
+                    f"(move {move_num}, {len(split_ucis)} moves: {preview_sans})."
+                )
+            else:
+                logger.info(f"First confirmed {defender_name} split in target: none (single confirmed line).")
 
         return leaves, effective_min_score, min_score_initialized
 
