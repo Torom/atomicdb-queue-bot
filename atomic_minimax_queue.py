@@ -319,6 +319,8 @@ class AtomicDBClient:
         self.cache: Dict[str, Optional[dict]] = {}
         self.query_count = 0
         self.last_request_time = 0.0
+        self._online_workers_cache: int = 0
+        self._online_workers_fetched_at: Optional[float] = None
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -511,6 +513,63 @@ class AtomicDBClient:
         except requests.RequestException as e:
             logger.warning(f"Could not retrieve 'my-queue' ({e}). Retrying in next interval...")
             return None
+
+    def my_workers_online(self) -> Optional[int]:
+        """
+        Queries active workers for the account (POST /atomicdb/api/my-workers/).
+        Returns the number of online workers, or None on error.
+        """
+        if not self.username or not self.password:
+            return 0
+
+        post_data = {
+            'username': self.username,
+            'password': self.password,
+        }
+        self._rate_limit()
+        url = f"{self.base_url}/api/my-workers/"
+        try:
+            resp = self.session.post(url, data=post_data, timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    if 'error' in data:
+                        logger.warning(f"my-workers reported error: {data['error']}")
+                        return None
+                    online_val = data.get('online')
+                    if isinstance(online_val, int):
+                        return max(0, online_val)
+                    workers = data.get('workers')
+                    if isinstance(workers, list):
+                        return sum(1 for w in workers if isinstance(w, dict) and w.get('online'))
+                return 0
+            elif resp.status_code in (429, 503):
+                retry_after = int(resp.headers.get('Retry-After', '2'))
+                logger.warning(f"HTTP {resp.status_code} ({resp.reason}) on my-workers. Waiting {retry_after}s...")
+                time.sleep(retry_after)
+                return None
+            else:
+                logger.warning(f"HTTP {resp.status_code} on my-workers: {resp.reason}")
+                return None
+        except requests.RequestException as e:
+            logger.warning(f"Could not retrieve 'my-workers' ({e}). Using cached count...")
+            return None
+
+    def get_online_workers_cached(self, refresh_interval: float = 600.0) -> int:
+        """
+        Returns the cached count of online workers, refreshing `/api/my-workers/`
+        at most once per `refresh_interval` seconds (default: 10 minutes).
+        """
+        if not self.username or not self.password:
+            return 0
+        now = time.monotonic()
+        if self._online_workers_fetched_at is None or (now - self._online_workers_fetched_at) >= refresh_interval:
+            res = self.my_workers_online()
+            if res is not None:
+                self._online_workers_cache = res
+                self._online_workers_fetched_at = now
+                logger.info(f"[Workers] {res} online -> queue trigger threshold: <= {res // 2} waiting.")
+        return self._online_workers_cache
 
     def live_request(self, key: str) -> Optional[dict]:
         """
@@ -2851,7 +2910,7 @@ def wait_for_completion(
     """
     Dynamically waits for submitted tasks to reach the next cycle condition.
     Returns immediately once:
-    1. None of our requested tasks are waiting to be computed (all are LEASED/searching or completed).
+    1. Remaining waiting tasks are at or below `online_workers // 2` (or 0 if no workers online).
     2. At least one task has completed (active queue length decreased by at least 1).
 
     Efficiency & Rate-Limiting:
@@ -2871,9 +2930,13 @@ def wait_for_completion(
     tracked_task_ids = {t['task_id'] for t in tracked_tasks if t.get('task_id') is not None}
     tracked_fens = {canonicalize_fen(t['fen']) for t in tracked_tasks if t.get('fen')}
 
+    online_workers = client.get_online_workers_cached(refresh_interval=600.0) if (client.username and client.password) else 0
+    waiting_threshold = (online_workers // 2) if online_workers > 0 else 0
+    threshold_info = f"trigger <= {waiting_threshold} waiting, " if waiting_threshold > 0 else ""
+
     logger.info(
         f"Waiting for {initial_count} task(s) "
-        f"(polling every {poll_interval}s, max wait: {max_wait if max_wait > 0 else '∞'}s)..."
+        f"({threshold_info}poll {poll_interval}s, max {max_wait if max_wait > 0 else '∞'}s)..."
     )
 
     seen_active_ids: Set[int] = set()
@@ -2966,18 +3029,18 @@ def wait_for_completion(
                 at_least_one_done = (finished_count >= 1) or (len(user_queue) <= initial_count - 1)
 
             # Condition to start next cycle early:
-            # 1. No requested task is waiting to be computed (all are LEASED/searching or finished)
+            # 1. Remaining queued tasks are at or below waiting_threshold (online_workers // 2, or 0)
             # 2. At least one task has completed (finished_count >= 1 or user_queue <= initial_count - 1)
-            none_waiting = (our_pending == 0)
+            effective_pending = max(pending, our_pending)
+            queue_low_enough = (effective_pending <= waiting_threshold)
 
-            if none_waiting and at_least_one_done:
+            if queue_low_enough and at_least_one_done:
                 if finished_count >= initial_count:
                     logger.info(f"All submitted tasks completed ({elapsed}s)")
                 else:
-                    active_searching = max(0, initial_count - finished_count)
                     logger.info(
-                        f"Cycle trigger: {active_searching} searching, 0 waiting, "
-                        f"{finished_count}/{initial_count} completed ({elapsed}s)"
+                        f"Cycle trigger: {leased} searching, {effective_pending} waiting "
+                        f"(<= {waiting_threshold}), {finished_count}/{initial_count} done ({elapsed}s)"
                     )
                 return True
 
