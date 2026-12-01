@@ -687,7 +687,7 @@ class MinimaxFrontierExplorer:
         strategy: str = "target",
         target_score: Optional[int] = None,
         margin_cp: int = 10,
-        defender_branching: int = 2,
+        defender_branching: int = -1,
         max_depth: int = 0,
         max_leaves: int = 0,
         max_queries: int = 0,
@@ -709,6 +709,22 @@ class MinimaxFrontierExplorer:
         self.max_no_progress = max_no_progress  # 0 = disabled
         self.attacker_stm = attacker_stm  # 'w', 'b', or None (auto from root score)
         self.known_analyzed_fens: Set[str] = set()
+
+    def _effective_defender_branching(self, dev_count: int) -> int:
+        """
+        Resolves max defensive moves for a node at `dev_count` deviations from the main PV.
+        Fixed `defender_branching >= 0` returns itself (`0` = unlimited).
+        Auto mode (`defender_branching < 0`) expands all target moves on the main PV
+        (`dev_count == 0 -> 0`), 2 moves along first-level deviations (`dev_count == 1 -> 2`),
+        and strictly follows the top move at deeper deviations (`dev_count >= 2 -> 1`).
+        """
+        if self.defender_branching >= 0:
+            return self.defender_branching
+        if dev_count <= 0:
+            return 0
+        if dev_count == 1:
+            return 2
+        return 1
 
     @staticmethod
     def _emit_leaves(
@@ -1212,7 +1228,7 @@ class MinimaxFrontierExplorer:
         """Executes priority-queue minimax traversal from initial_nodes and returns discovered leaves."""
         attacker_parity = 0 if attacker_stm == root_stm else 1
         leaves: List[LeafCandidate] = []
-        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...], int]] = []
+        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...], int, int]] = []
         push_seq = 0
         pv_below_target = False
         pv_end_fallback_leaf: Optional[LeafCandidate] = None
@@ -1221,12 +1237,13 @@ class MinimaxFrontierExplorer:
             item: Tuple[float, int, List[str], Set[str], str, bool, int, int, str],
             tokens: Tuple[dict, ...],
             node_branch_depth: int = 0,
+            node_dev_count: int = 0,
         ) -> None:
             nonlocal push_seq
             for tok in tokens:
                 tok['open_nodes'] += 1
             push_seq += 1
-            heappush(frontier, (*item, push_seq, tokens, node_branch_depth))
+            heappush(frontier, (*item, push_seq, tokens, node_branch_depth, node_dev_count))
 
         def _mark_tokens_work(tokens: Tuple[dict, ...]) -> None:
             for tok in tokens:
@@ -1241,7 +1258,11 @@ class MinimaxFrontierExplorer:
                     and not (max_leaves_limit > 0 and len(leaves) >= max_leaves_limit)
                     and not (self.max_queries > 0 and self.client.query_count >= self.max_queries)
                 ):
-                    tok['refill_one']()
+                    refund = bool(
+                        tok.get('was_refill', False)
+                        and tok.get('transposition_hit', False)
+                    )
+                    tok['refill_one'](refund_budget=refund)
 
         def _step_node(
             priority: float,
@@ -1255,6 +1276,7 @@ class MinimaxFrontierExplorer:
             parent_fen_str: str,
             branch_tokens: Tuple[dict, ...],
             branch_depth: int,
+            dev_count: int,
         ) -> None:
             nonlocal effective_min_score, min_score_initialized, pv_below_target, pv_end_fallback_leaf
 
@@ -1266,6 +1288,8 @@ class MinimaxFrontierExplorer:
                 return
 
             if fen in visited_nodes:
+                for tok in branch_tokens:
+                    tok['transposition_hit'] = True
                 return
             visited_nodes.add(fen)
 
@@ -1388,6 +1412,7 @@ class MinimaxFrontierExplorer:
                 return
 
             # Select moves to follow according to chosen strategy
+            eff_def_branch = self._effective_defender_branching(dev_count)
             defender_overflow: List[dict] = []
             selected_moves = self._select_moves(
                 stm, moves, best_move,
@@ -1397,6 +1422,7 @@ class MinimaxFrontierExplorer:
                 is_pv=is_pv,
                 board=board,
                 overflow_out=defender_overflow,
+                dev_count=dev_count,
             )
 
             if not selected_moves:
@@ -1612,10 +1638,12 @@ class MinimaxFrontierExplorer:
                             f"Repetition at depth {depth}: Attacker has no non-cyclic exits left -> branch discarded."
                         )
 
-            subtree_refills_left = self.defender_branching
+            subtree_refills_left = eff_def_branch
 
-            def _refill_one() -> None:
+            def _refill_one(refund_budget: bool = False) -> None:
                 nonlocal subtree_refills_left
+                if refund_budget:
+                    subtree_refills_left += 1
                 if subtree_refills_left <= 0:
                     return
                 while (
@@ -1633,7 +1661,8 @@ class MinimaxFrontierExplorer:
                         *cand,
                         refill_batch,
                         allow_primary_pv_flag=False,
-                        attach_and_token=(subtree_refills_left > 1 and bool(defender_overflow)),
+                        attach_and_token=bool(defender_overflow),
+                        is_refill_token=True,
                     )
                     if st_res == 'limit':
                         return
@@ -1655,6 +1684,7 @@ class MinimaxFrontierExplorer:
                 out_leaves: List[LeafCandidate],
                 allow_primary_pv_flag: bool = True,
                 attach_and_token: bool = False,
+                is_refill_token: bool = False,
             ) -> str:
                 nonlocal pv_end_fallback_leaf
                 uci = m['uci']
@@ -1689,6 +1719,7 @@ class MinimaxFrontierExplorer:
                 visit_bonus = -min(move_visits, 50) * 2.0
                 score_bonus = -move_score / 10.0 if move_score is not None else 0.0
                 child_branch_depth = branch_depth if is_primary_pv else new_depth
+                child_dev_count = dev_count if is_primary_pv else (dev_count + 1)
                 child_priority = (
                     (child_branch_depth * 1_000_000.0)
                     + (-new_depth * 1000.0)
@@ -1774,17 +1805,27 @@ class MinimaxFrontierExplorer:
                         return 'leaf'
                     return 'filtered'
                 else:
-                    has_unconfirmed_ancestor = any(not t['found_work'] for t in branch_tokens)
+                    has_unconfirmed_ancestor = any(
+                        not t['found_work'] and not t.get('from_pv', False)
+                        for t in branch_tokens
+                    )
                     if (
                         attach_and_token
                         and not has_unconfirmed_ancestor
                         and stm != attacker_stm
-                        and self.defender_branching > 0
+                        and eff_def_branch > 0
                         and subtree_refills_left > 0
                         and defender_overflow
                         and move_visits > 0
                     ):
-                        tok = {'open_nodes': 0, 'found_work': False, 'refill_one': _refill_one}
+                        tok = {
+                            'open_nodes': 0,
+                            'found_work': False,
+                            'refill_one': _refill_one,
+                            'from_pv': is_pv,
+                            'was_refill': is_refill_token,
+                            'transposition_hit': False,
+                        }
                         child_tokens = branch_tokens + (tok,)
                     else:
                         child_tokens = branch_tokens
@@ -1792,6 +1833,7 @@ class MinimaxFrontierExplorer:
                         (child_priority, new_depth, new_path, new_path_fens, child_fen, child_is_pv, new_no_progress, new_last_prog_depth, fen),
                         child_tokens,
                         child_branch_depth,
+                        child_dev_count,
                     )
                     return 'pushed_visited' if move_visits > 0 else 'pushed_known'
 
@@ -1814,7 +1856,7 @@ class MinimaxFrontierExplorer:
 
             # Refill AND-node branching slots that immediately came back as already-analyzed
             refill_needed = sum(1 for l in node_leaves if l.fen in self.known_analyzed_fens)
-            while stm != attacker_stm and self.defender_branching > 0 and refill_needed > 0 and defender_overflow:
+            while stm != attacker_stm and eff_def_branch > 0 and refill_needed > 0 and defender_overflow:
                 refill_leaves: List[LeafCandidate] = []
                 slots_left = refill_needed
                 hit_limit = False
@@ -1845,7 +1887,7 @@ class MinimaxFrontierExplorer:
                     break
 
         for node in initial_nodes:
-            _push_frontier(node, (), 0)
+            _push_frontier(node, (), 0, 0)
 
         last_logged_query = self.client.query_count
         while frontier:
@@ -1866,11 +1908,11 @@ class MinimaxFrontierExplorer:
                     f"Open nodes: {len(frontier)}"
                 )
 
-            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens, branch_depth = heappop(frontier)
+            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens, branch_depth, dev_count = heappop(frontier)
             try:
                 _step_node(
                     priority, depth, path, path_fens, fen, is_pv,
-                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens, branch_depth,
+                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens, branch_depth, dev_count,
                 )
             finally:
                 _release_tokens(branch_tokens)
@@ -2201,8 +2243,10 @@ class MinimaxFrontierExplorer:
         is_pv: bool = False,
         board: Optional[chess.variant.AtomicBoard] = None,
         overflow_out: Optional[List[dict]] = None,
+        dev_count: int = 0,
     ) -> List[dict]:
         """Selects moves relevant for minimax/solving based on strategy."""
+        eff_def_branch = self._effective_defender_branching(dev_count)
         def _is_known_analyzed_zero_visit(m: dict) -> bool:
             if m.get('visits', 0) != 0 or board is None or not m.get('uci'):
                 return False
@@ -2345,7 +2389,7 @@ class MinimaxFrontierExplorer:
                     return []
 
                 candidates.sort(key=lambda m: (m['score'], 0 if m.get('borrowed', False) else 1), reverse=True)
-                def_branch = self.defender_branching if self.defender_branching > 0 else len(candidates)
+                def_branch = eff_def_branch if eff_def_branch > 0 else len(candidates)
                 selected, overflow = _select_with_refill(candidates, def_branch)
                 if is_pv and bm_m and bm_m not in selected:
                     selected.append(bm_m)
@@ -2376,7 +2420,7 @@ class MinimaxFrontierExplorer:
                 if self.skip_zero_cp:
                     unsolved = [m for m in unsolved if m.get('score') != 0]
                 unsolved.sort(key=lambda m: (m.get('score') is not None, m.get('score', -99999)), reverse=True)
-                def_branch = self.defender_branching if self.defender_branching > 0 else len(unsolved)
+                def_branch = eff_def_branch if eff_def_branch > 0 else len(unsolved)
                 selected, overflow = _select_with_refill(unsolved, def_branch)
                 if overflow_out is not None and overflow:
                     overflow_out.extend(overflow)
@@ -2807,13 +2851,15 @@ def run_cycle(
                         f"re-traversing at base settings..."
                     )
                     _maybe_advance_local_target("[RE-BACKPROP]")
+                    branch_label = "auto" if explorer.defender_branching < 0 else str(explorer.defender_branching)
                     if _run_rebackprop_pass(
-                        f"[RE-BACKPROP] Exploring at {format_pawns(explorer.target_score)} (def-branch: {explorer.defender_branching})..."
+                        f"[RE-BACKPROP] Exploring at {format_pawns(explorer.target_score)} (def-branch: {branch_label})..."
                     ) > 0:
                         break
 
-                if queued_count == 0 and explorer.defender_branching > 0:
+                if queued_count == 0 and explorer.defender_branching != 0:
                     orig_branching = explorer.defender_branching
+                    orig_branch_label = "auto" if orig_branching < 0 else str(orig_branching)
                     orig_max_leaves = explorer.max_leaves
                     orig_max_queue = current_max_queue
 
@@ -2839,14 +2885,14 @@ def run_cycle(
                             server_target_updated = True
                             logger.info(
                                 f"[BREAKER] Target updated to {format_pawns(new_target)}; "
-                                f"aborting breaker pass to restart from def-branch {orig_branching}."
+                                f"aborting breaker pass to restart from def-branch {orig_branch_label}."
                             )
                         else:
                             explorer.rebackprop_cache(root_fen)
                             if _maybe_advance_local_target("[RE-BACKPROP]"):
                                 _run_rebackprop_pass(
                                     f"[RE-BACKPROP] Re-traversing at new local target {format_pawns(explorer.target_score)} "
-                                    f"with base settings (def-branch: {orig_branching})..."
+                                    f"with base settings (def-branch: {orig_branch_label})..."
                                 )
                             if queued_count == 0:
                                 logger.info(
@@ -3215,6 +3261,24 @@ def resolve_credentials(
     return username, password, source
 
 
+def _parse_defender_branching(value: str) -> int:
+    """Parses --defender-branching ('auto' -> -1, or non-negative integer >= 0)."""
+    norm = value.strip().lower()
+    if norm == "auto":
+        return -1
+    try:
+        ival = int(norm)
+    except ValueError as ex:
+        raise argparse.ArgumentTypeError(
+            f"invalid --defender-branching value '{value}' (expected 'auto' or integer >= 0)"
+        ) from ex
+    if ival < 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid --defender-branching value '{value}' (expected 'auto' or integer >= 0)"
+        )
+    return ival
+
+
 def parse_arguments():
     parser = argparse.ArgumentParser(
         description="AtomicDB Minimax Queue Bot: Finds and queues critical leaf nodes."
@@ -3254,9 +3318,9 @@ def parse_arguments():
     )
     parser.add_argument(
         "--defender-branching",
-        type=int,
-        default=2,
-        help="Max candidate moves for the opponent/defender to explore at each node (default: 2; 0 = unlimited)"
+        type=_parse_defender_branching,
+        default="auto",
+        help="Max defensive moves per AND node: 'auto' (default: all on PV, 2 at 1st deviation, 1 deeper), or fixed integer >= 0 (0 = unlimited)"
     )
     parser.add_argument("--max-depth", type=int, default=0, help="Max search depth in plies (0 = unlimited, default: 0)")
     parser.add_argument(
@@ -3582,7 +3646,12 @@ def main():
     depth_str = "Unlimited" if args.max_depth == 0 else f"{args.max_depth} plies"
     no_prog_str = "Disabled" if args.max_no_progress == 0 else f"{args.max_no_progress} plies"
     leaves_str = "All discovered" if args.max_leaves == 0 else str(args.max_leaves)
-    branching_str = "Unlimited" if eff_defender_branching == 0 else str(eff_defender_branching)
+    if eff_defender_branching < 0:
+        branching_str = "auto (PV:all, dev1:2, dev2+:1)"
+    elif eff_defender_branching == 0:
+        branching_str = "Unlimited"
+    else:
+        branching_str = str(eff_defender_branching)
     if args.strategy in ("target", "and_or"):
         print(f" Defender Br: {branching_str} max defensive tries per AND node")
     if args.strategy == "target":
