@@ -331,10 +331,10 @@ class AtomicDBClient:
         """Closes the underlying requests session."""
         self.session.close()
 
-    def _rate_limit(self, min_interval: float = 0.1):
+    def _rate_limit(self, min_interval: float = 0.05):
         """
-        Enforces a minimum interval between requests (default: 0.1s = 10 req/s)
-        to stay safely within Nginx's rate limit of 10 req/s regardless of network RTT.
+        Enforces a minimum interval between requests (default: 0.05s = 20 req/s)
+        to stay safely within Nginx's rate limit of 20 req/s regardless of network RTT.
         """
         now = time.perf_counter()
         elapsed = now - self.last_request_time
@@ -2962,8 +2962,8 @@ def wait_for_completion(
     Efficiency & Rate-Limiting:
     - For logged-in user: Polls the central 'my-queue' endpoint directly (1 request per poll),
       instead of sending hundreds of individual queries for each position.
-    - For external/anonymous tasks: Strictly throttled polling (max 9-10 queries/s, max 10 per interval),
-      to never exceed the server rate limit (10 req/s).
+    - For external/anonymous tasks: Strictly throttled polling (max 20 queries/s, max 10 per interval),
+      to never exceed the server rate limit (20 req/s).
     """
     if not tracked_tasks:
         return True
@@ -3101,7 +3101,7 @@ def wait_for_completion(
             continue
 
         # --- PATH 2: External or anonymous tasks (throttled!) ---
-        # Check at most 10 tasks per poll step (throttled to 10 req/s via _rate_limit)
+        # Check at most 10 tasks per poll step (throttled to 20 req/s via _rate_limit)
         check_batch = list(active_tasks.items())[:10]
         finished_keys = []
         leased_count = 0
