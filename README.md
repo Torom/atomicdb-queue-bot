@@ -179,7 +179,7 @@ You can anchor the search at any line or defense variation:
 | `--attacker` | `auto` | Attacker side (`auto` = side with positive root score, or `w` at 0/unknown; `w` / `b` to override) |
 | `--target-score` | `auto` | Target minimax score in cp (`auto` [default: fetches API record + 1 cp] or explicit integer) |
 | `--margin-cp` | `0` | Centipawn tolerance for near-ties (`0` = strictly best move in `target` mode; `10` in `margin` mode) |
-| `--defender-branching`| `auto` | Max defensive moves per AND node (`auto` [default]: all on PV, `2` at 1st deviation, `1` deeper; or fixed `0`=unlimited, `1`, `2`, ...) |
+| `--defender-branching`| `auto` | Max defensive moves per AND node (`auto` [default]: all at first split, `2` afterwards; or fixed `0`=unlimited, `1`, `2`, ...) |
 | `--max-depth` | `0` | Max search depth in plies (`0` = unlimited) |
 | `--max-no-progress` | `100` | Max plies without capture or pawn move before pruning / progress recovery (`0` = disabled) |
 | `--max-leaves` | `0` | Max leaves to queue per cycle (`0` = unlimited) |
