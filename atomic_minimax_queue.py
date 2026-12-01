@@ -710,16 +710,52 @@ class MinimaxFrontierExplorer:
         self.attacker_stm = attacker_stm  # 'w', 'b', or None (auto from root score)
         self.known_analyzed_fens: Set[str] = set()
 
-    def _effective_defender_branching(self, is_pv: bool = False) -> int:
+    def _effective_defender_branching(self, has_split: bool = False) -> int:
         """
-        Resolves max defensive moves for a node.
+        Resolves max defensive moves for a node based on whether a real defender
+        split has already occurred on the path from the root (`has_split`).
         Fixed `defender_branching >= 0` returns itself (`0` = unlimited).
-        Auto mode (`defender_branching < 0`) expands all target moves along the
-        main PV (`is_pv == True -> 0`) and caps off-PV branches at `2` (`is_pv == False -> 2`).
+        Auto mode (`defender_branching < 0`) expands all target moves until and including
+        the first real defender split (`has_split == False -> 0`), then caps all
+        downstream AND nodes (both PV and off-PV) at `2` (`has_split == True -> 2`).
         """
         if self.defender_branching >= 0:
             return self.defender_branching
-        return 0 if is_pv else 2
+        return 2 if has_split else 0
+
+    def _is_real_defender_split(self, board: chess.variant.AtomicBoard, selected_moves: List[dict]) -> bool:
+        """
+        Returns True if `selected_moves` diverge into at least 2 distinct positions
+        after the attacker's immediate reply (ignoring fake explosion transpositions
+        where all candidate replies collapse to the exact same position).
+        """
+        if len(selected_moves) < 2:
+            return False
+        distinct_targets: Set[str] = set()
+        for m in selected_moves:
+            uci = m.get('uci')
+            if not uci:
+                continue
+            try:
+                b_child = board.copy(stack=False)
+                b_child.push(chess.Move.from_uci(uci))
+                child_fen = canonicalize_fen(b_child.fen())
+            except Exception:
+                continue
+            target_fen = child_fen
+            child_data = self.client.query(child_fen)
+            if child_data and child_data.get('visits', 0) > 0:
+                w_bm = child_data.get('best_move')
+                if w_bm:
+                    try:
+                        b_child.push(chess.Move.from_uci(w_bm))
+                        target_fen = canonicalize_fen(b_child.fen())
+                    except Exception:
+                        pass
+            distinct_targets.add(target_fen)
+            if len(distinct_targets) >= 2:
+                return True
+        return False
 
     @staticmethod
     def _emit_leaves(
@@ -1223,7 +1259,7 @@ class MinimaxFrontierExplorer:
         """Executes priority-queue minimax traversal from initial_nodes and returns discovered leaves."""
         attacker_parity = 0 if attacker_stm == root_stm else 1
         leaves: List[LeafCandidate] = []
-        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...], int]] = []
+        frontier: List[Tuple[float, int, List[str], Set[str], str, bool, int, int, str, int, Tuple[dict, ...], int, bool]] = []
         push_seq = 0
         pv_below_target = False
         pv_end_fallback_leaf: Optional[LeafCandidate] = None
@@ -1232,12 +1268,13 @@ class MinimaxFrontierExplorer:
             item: Tuple[float, int, List[str], Set[str], str, bool, int, int, str],
             tokens: Tuple[dict, ...],
             node_branch_depth: int = 0,
+            node_has_split: bool = False,
         ) -> None:
             nonlocal push_seq
             for tok in tokens:
                 tok['open_nodes'] += 1
             push_seq += 1
-            heappush(frontier, (*item, push_seq, tokens, node_branch_depth))
+            heappush(frontier, (*item, push_seq, tokens, node_branch_depth, node_has_split))
 
         def _mark_tokens_work(tokens: Tuple[dict, ...]) -> None:
             for tok in tokens:
@@ -1270,6 +1307,7 @@ class MinimaxFrontierExplorer:
             parent_fen_str: str,
             branch_tokens: Tuple[dict, ...],
             branch_depth: int,
+            has_split: bool,
         ) -> None:
             nonlocal effective_min_score, min_score_initialized, pv_below_target, pv_end_fallback_leaf
 
@@ -1405,7 +1443,7 @@ class MinimaxFrontierExplorer:
                 return
 
             # Select moves to follow according to chosen strategy
-            eff_def_branch = self._effective_defender_branching(is_pv)
+            eff_def_branch = self._effective_defender_branching(has_split)
             defender_overflow: List[dict] = []
             selected_moves = self._select_moves(
                 stm, moves, best_move,
@@ -1415,24 +1453,19 @@ class MinimaxFrontierExplorer:
                 is_pv=is_pv,
                 board=board,
                 overflow_out=defender_overflow,
+                has_split=has_split,
             )
+            if has_split:
+                child_has_split = True
+            elif self.defender_branching < 0 and stm != attacker_stm and len(selected_moves) >= 2:
+                child_has_split = self._is_real_defender_split(board, selected_moves)
+            else:
+                child_has_split = False
 
             if not selected_moves:
                 if self.strategy == "target" and stm != attacker_stm:
                     logger.debug(f"Branch secured at depth {depth}: all defender responses meet target score.")
                 return
-
-            for sm in selected_moves:
-                if sm.get('_is_preferred_pv') and best_move and sm.get('uci') != best_move:
-                    sm_san = move_to_san(board, sm.get('uci'))
-                    bm_san = move_to_san(board, best_move)
-                    move_num = 1 + (depth + (1 if root_stm == 'b' else 0)) // 2
-                    logger.info(
-                        f"Progress move '{sm_san}' over '{bm_san}' at move {move_num} (score {format_pawns(sm.get('score'))})."
-                        if sm.get('score') is not None else
-                        f"Progress move '{sm_san}' over '{bm_san}' at move {move_num}."
-                    )
-                    break
 
             # Check which selected moves avoid path repetition (cycle) and 50-move no-progress limit
             enforce_no_progress = self._is_no_progress_draw_active(effective_min_score)
@@ -1690,9 +1723,7 @@ class MinimaxFrontierExplorer:
                 is_borrowed = bool(m.get('borrowed', False))
 
                 # 0 cp and min-score check for follow-up moves
-                is_primary_pv = allow_primary_pv_flag and (
-                    m.get('_is_preferred_pv', False) or (best_move is not None and uci == best_move)
-                )
+                is_primary_pv = allow_primary_pv_flag and best_move is not None and uci == best_move
                 child_is_pv = is_pv and is_primary_pv
                 if not child_is_pv:
                     if self.skip_zero_cp and move_score is not None and move_score == 0:
@@ -1824,6 +1855,7 @@ class MinimaxFrontierExplorer:
                         (child_priority, new_depth, new_path, new_path_fens, child_fen, child_is_pv, new_no_progress, new_last_prog_depth, fen),
                         child_tokens,
                         child_branch_depth,
+                        child_has_split,
                     )
                     return 'pushed_visited' if move_visits > 0 else 'pushed_known'
 
@@ -1877,7 +1909,7 @@ class MinimaxFrontierExplorer:
                     break
 
         for node in initial_nodes:
-            _push_frontier(node, (), 0)
+            _push_frontier(node, (), 0, False)
 
         last_logged_query = self.client.query_count
         while frontier:
@@ -1898,11 +1930,11 @@ class MinimaxFrontierExplorer:
                     f"Open nodes: {len(frontier)}"
                 )
 
-            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens, branch_depth = heappop(frontier)
+            priority, depth, path, path_fens, fen, is_pv, no_progress_plies, last_progress_depth, parent_fen_str, _seq, branch_tokens, branch_depth, has_split = heappop(frontier)
             try:
                 _step_node(
                     priority, depth, path, path_fens, fen, is_pv,
-                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens, branch_depth,
+                    no_progress_plies, last_progress_depth, parent_fen_str, branch_tokens, branch_depth, has_split,
                 )
             finally:
                 _release_tokens(branch_tokens)
@@ -2181,47 +2213,6 @@ class MinimaxFrontierExplorer:
 
         return recovered
 
-    def _prefer_progress_attacker_move(
-        self,
-        anchor: dict,
-        candidates: List[dict],
-        board: Optional[chess.variant.AtomicBoard],
-    ) -> dict:
-        """
-        If `anchor` (typically DB best_move) does not reset the 50-move rule while one or more
-        equal-score UNKNOWN candidates do, returns the best-supported progress candidate instead.
-        """
-        if board is None or len(candidates) <= 1:
-            return anchor
-
-        def _is_prog(m: dict) -> bool:
-            uci = m.get('uci')
-            if not uci:
-                return False
-            try:
-                return board.is_zeroing(chess.Move.from_uci(uci))
-            except Exception:
-                return False
-
-        if _is_prog(anchor):
-            return anchor
-
-        progress_ties = [m for m in candidates if m.get('uci') != anchor.get('uci') and _is_prog(m)]
-        if not progress_ties:
-            return anchor
-
-        progress_ties.sort(
-            key=lambda m: (
-                1 if m.get('visits', 0) > 0 else 0,
-                1 if not m.get('borrowed', False) else 0,
-                min(m.get('visits', 0), 1000),
-            ),
-            reverse=True,
-        )
-        chosen = dict(progress_ties[0])
-        chosen['_is_preferred_pv'] = True
-        return chosen
-
     def _select_moves(
         self,
         stm: str,
@@ -2233,9 +2224,10 @@ class MinimaxFrontierExplorer:
         is_pv: bool = False,
         board: Optional[chess.variant.AtomicBoard] = None,
         overflow_out: Optional[List[dict]] = None,
+        has_split: bool = False,
     ) -> List[dict]:
         """Selects moves relevant for minimax/solving based on strategy."""
-        eff_def_branch = self._effective_defender_branching(is_pv)
+        eff_def_branch = self._effective_defender_branching(has_split)
         def _is_known_analyzed_zero_visit(m: dict) -> bool:
             if m.get('visits', 0) != 0 or board is None or not m.get('uci'):
                 return False
@@ -2287,15 +2279,11 @@ class MinimaxFrontierExplorer:
 
             if stm == attacker_stm:
                 # Attacker (OR node): chooses its attack freely and strictly plays its
-                # single best move (max score), preferring a 50-move-resetting move when equal-score moves tie.
+                # single best move (best_move / max score).
                 if is_pv and best_move:
                     bm_m = next((m for m in scored_moves if m['uci'] == best_move and m.get('status') == 'UNKNOWN'), None)
                     if bm_m:
-                        tie_pool = [
-                            m for m in scored_moves
-                            if m['score'] == bm_m['score'] and m.get('status') == 'UNKNOWN'
-                        ]
-                        selected = [self._prefer_progress_attacker_move(bm_m, tie_pool, board)]
+                        selected = [bm_m]
                     else:
                         bm_m = next((m for m in moves if m['uci'] == best_move), None)
                         selected = [bm_m] if bm_m else []
@@ -2310,7 +2298,7 @@ class MinimaxFrontierExplorer:
                             anchor = next((m for m in best_candidates if m['uci'] == best_move), None)
                         if anchor is None:
                             anchor = best_candidates[0]
-                        selected = [self._prefer_progress_attacker_move(anchor, best_candidates, board)]
+                        selected = [anchor]
                     elif best_move:
                         selected = [m for m in scored_moves if m['uci'] == best_move][:1]
                     else:
@@ -2425,8 +2413,7 @@ class MinimaxFrontierExplorer:
 
         if best_move and len(selected) > 1:
             selected.sort(key=lambda m: (
-                not m.get('_is_preferred_pv', False) and m.get('uci') != best_move,
-                0 if m.get('_is_preferred_pv', False) else 1,
+                m.get('uci') != best_move,
                 -(m.get('score') if m.get('score') is not None else -99999)
             ))
 
@@ -3309,7 +3296,7 @@ def parse_arguments():
         "--defender-branching",
         type=_parse_defender_branching,
         default="auto",
-        help="Max defensive moves per AND node: 'auto' (default: all on PV, 2 off-PV), or fixed integer >= 0 (0 = unlimited)"
+        help="Max defensive moves per AND node: 'auto' (default: all at first split, 2 afterwards), or fixed integer >= 0 (0 = unlimited)"
     )
     parser.add_argument("--max-depth", type=int, default=0, help="Max search depth in plies (0 = unlimited, default: 0)")
     parser.add_argument(
@@ -3636,7 +3623,7 @@ def main():
     no_prog_str = "Disabled" if args.max_no_progress == 0 else f"{args.max_no_progress} plies"
     leaves_str = "All discovered" if args.max_leaves == 0 else str(args.max_leaves)
     if eff_defender_branching < 0:
-        branching_str = "auto (PV:all, off-PV:2)"
+        branching_str = "auto (1st split:all, then:2)"
     elif eff_defender_branching == 0:
         branching_str = "Unlimited"
     else:
