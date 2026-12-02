@@ -199,6 +199,14 @@ You can anchor the search at any line or defense variation:
 
 ---
 
+## Tools
+
+Additional helper utilities live in [`tools/`](tools/README.md):
+
+- **[`tools/atomic_pgn_upload.py`](tools/atomic_pgn_upload.py)** — Fast streaming batch uploader for `.pgn` and `.pgn.zst` files (single files or directory trees) with depth, piece-count, Elo, title, frequency, SQLite caching, and `/api/request-children` batching. See [`tools/README.md`](tools/README.md).
+
+---
+
 ## License
 
 MIT License. See repository for details.

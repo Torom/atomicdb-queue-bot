@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.atomicdb_pgn_cache.sqlite*
 
 # C extensions
 *.so
@@ -39,6 +40,7 @@ venv.bak/
 
 # Local upstream reference repository
 openbench-repo/
+lichess_atomic_pgns/
 
 # IDE & editors
 .vscode/
