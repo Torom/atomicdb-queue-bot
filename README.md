@@ -77,7 +77,7 @@ uv run atomic_minimax_queue.py --max-leaves 2 --dry-run
 
 - **`--strategy target` (Default, Proof-Frontier / Record Breaking)**:
   Directly aims to break or achieve a target score (by default auto-fetched as `highest_score + 1` from `/atomicdb/api/roots`).
-  The attacker (automatically determined from the root advantage, e.g. White even after `1. Nf3`, or explicitly set via `--attacker`) explores top winning candidates (OR nodes). The defender explores unrefuted defenses (AND nodes, up to `--defender-branching 2` by default) that hold the attacker below the target score, cutting off branches that already reach the target.
+  The attacker (automatically determined from the root advantage, e.g. White even after `1. Nf3`, or explicitly set via `--attacker`) explores top winning candidates (OR nodes), breaking exact score ties by smallest `entropy_bits` (lowest remaining proof work). The defender explores unrefuted defenses (AND nodes, up to `--defender-branching 2` by default) that hold the attacker below the target score, cutting off branches that already reach the target.
   If the tree saturates without finding open leaves, the bot first runs a local in-memory negamax re-backpropagation over cached nodes to bypass deferred server backpropagation lag, and if still needed (when `--defender-branching > 0`) executes a single **saturation breaker** pass (`AND-width`, `def=unlimited` at base margin, capped by `--breaker-max-leaves`), reverting to base settings afterward.
   Once the target score is achieved in daemon mode, it logs success and automatically advances to the next record!
   ```bash
@@ -104,6 +104,12 @@ uv run atomic_minimax_queue.py --max-leaves 2 --dry-run
   Treats the advantaged side at the root (or `--attacker w|b`) as the attacker (OR nodes, picking best moves within margin) and the opponent as the defender (AND nodes, queuing multiple unrefuted defensive options up to `--defender-branching`).
   ```bash
   uv run atomic_minimax_queue.py --strategy and_or --margin-cp 10 --defender-branching 3
+  ```
+
+- **`--strategy entropy` (Proof-Closing Search)**:
+  Aims to close winning variations using the server's `entropy_bits` estimate while staying strictly on known/scored (MultiPV) moves (ignoring completely unexplored `score is None` / `floor` moves). On both OR nodes (attacker) and AND nodes (defender), it prioritizes the unsolved moves with the **smallest `entropy_bits`** (closest to proof closure, up to `--defender-branching` on AND nodes) so small/near-solved side branches are closed first.
+  ```bash
+  uv run atomic_minimax_queue.py --strategy entropy
   ```
 
 ---
@@ -175,7 +181,7 @@ You can anchor the search at any line or defense variation:
 |---|---|---|
 | `--fen` | Start position | Root FEN position for tree traversal |
 | `--moves` | `None` | Initial move sequence in UCI or SAN (`"1. Nf3 f6"`) to set root position |
-| `--strategy` | `target` | Traversal strategy (`target` [default], `margin`, `exact`, `and_or`) |
+| `--strategy` | `target` | Traversal strategy (`target` [default, with OR `entropy_bits` tie-break], `margin`, `exact`, `and_or`, `entropy`) |
 | `--attacker` | `auto` | Attacker side (`auto` = side with positive root score, or `w` at 0/unknown; `w` / `b` to override) |
 | `--target-score` | `auto` | Target minimax score in cp (`auto` [default: fetches API record + 1 cp] or explicit integer) |
 | `--margin-cp` | `0` | Centipawn tolerance for near-ties (`0` = strictly best move in `target` mode; `10` in `margin` mode) |

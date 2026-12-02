@@ -947,7 +947,7 @@ def _handle_single_task_result(
             )
         else:
             stats.queued += 1
-    elif status in ("already-queued", "already-requested", "expanded"):
+    elif status in ("already-queued", "moved-to-front", "already-requested", "expanded"):
         stats.already_queued += 1
     elif status in DONE_REASONS:
         stats.already_analyzed += 1

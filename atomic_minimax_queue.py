@@ -1455,6 +1455,21 @@ class MinimaxFrontierExplorer:
                 overflow_out=defender_overflow,
                 has_split=has_split,
             )
+            primary_uci = best_move
+            if self.strategy == "entropy" and selected_moves:
+                primary_uci = selected_moves[0].get('uci') or best_move
+            elif self.strategy == "target" and stm == attacker_stm and selected_moves and best_move:
+                sel0 = selected_moves[0]
+                sel0_uci = sel0.get('uci')
+                sel0_score = sel0.get('score')
+                bm_entry = next((m for m in moves if m.get('uci') == best_move), None)
+                if (
+                    sel0_uci
+                    and bm_entry is not None
+                    and sel0_score is not None
+                    and sel0_score == bm_entry.get('score')
+                ):
+                    primary_uci = sel0_uci
             if has_split:
                 child_has_split = True
             elif self.defender_branching < 0 and stm != attacker_stm and len(selected_moves) >= 2:
@@ -1723,7 +1738,7 @@ class MinimaxFrontierExplorer:
                 is_borrowed = bool(m.get('borrowed', False))
 
                 # 0 cp and min-score check for follow-up moves
-                is_primary_pv = allow_primary_pv_flag and best_move is not None and uci == best_move
+                is_primary_pv = allow_primary_pv_flag and primary_uci is not None and uci == primary_uci
                 child_is_pv = is_pv and is_primary_pv
                 if not child_is_pv:
                     if self.skip_zero_cp and move_score is not None and move_score == 0:
@@ -1741,11 +1756,15 @@ class MinimaxFrontierExplorer:
                 pv_bonus = -10000.0 if child_is_pv else 0.0
                 visit_bonus = -min(move_visits, 50) * 2.0
                 score_bonus = -move_score / 10.0 if move_score is not None else 0.0
+                if self.strategy == "entropy" and attacker_stm == "w":
+                    tie_or_ent_cost = min(self._move_entropy_bits(m), 1000.0) * 0.5
+                else:
+                    tie_or_ent_cost = visit_bonus + score_bonus
                 child_branch_depth = branch_depth if is_primary_pv else new_depth
                 child_priority = (
                     (child_branch_depth * 1_000_000.0)
                     + (-new_depth * 1000.0)
-                    + bm_bonus + pv_bonus + visit_bonus + score_bonus
+                    + bm_bonus + pv_bonus + tie_or_ent_cost
                 )
 
                 if move_visits == 0 and child_fen not in self.known_analyzed_fens:
@@ -1953,7 +1972,7 @@ class MinimaxFrontierExplorer:
             leaves.append(pv_end_fallback_leaf)
             self._emit_leaves([pv_end_fallback_leaf], on_leaf, on_leaves)
 
-        if log_first_defender_split and self.strategy == "target":
+        if log_first_defender_split and self.strategy in ("target", "entropy"):
             defender_name = "Black" if attacker_stm == 'w' else "White"
             confirmed_leaves = [l for l in leaves if l.fen not in self.known_analyzed_fens]
             splits_by_depth_prefix: Dict[Tuple[int, Tuple[str, ...]], List[str]] = {}
@@ -1986,11 +2005,11 @@ class MinimaxFrontierExplorer:
                 if len(split_ucis) > 5:
                     preview_sans += ", ..."
                 logger.info(
-                    f"First confirmed {defender_name} split in target: depth {split_depth} plies "
+                    f"First confirmed {defender_name} split in {self.strategy}: depth {split_depth} plies "
                     f"(move {move_num}, {len(split_ucis)} moves: {preview_sans})."
                 )
             else:
-                logger.info(f"First confirmed {defender_name} split in target: none (single confirmed line).")
+                logger.info(f"First confirmed {defender_name} split in {self.strategy}: none (single confirmed line).")
 
         return leaves, effective_min_score, min_score_initialized
 
@@ -2213,6 +2232,17 @@ class MinimaxFrontierExplorer:
 
         return recovered
 
+    @staticmethod
+    def _move_entropy_bits(m: dict) -> float:
+        """Returns a move's proof entropy in bits (`inf` when absent / +inf)."""
+        h = m.get("entropy_bits")
+        if h is None:
+            return float("inf")
+        try:
+            return float(h)
+        except (TypeError, ValueError):
+            return float("inf")
+
     def _select_moves(
         self,
         stm: str,
@@ -2263,6 +2293,8 @@ class MinimaxFrontierExplorer:
                 scored_moves = [m for m in scored_moves if m['score'] >= effective_min_score or (is_pv and best_move and m['uci'] == best_move)]
 
         if not scored_moves:
+            if self.strategy == "entropy":
+                return []
             if best_move:
                 return [m for m in moves if m['uci'] == best_move]
             return []
@@ -2273,17 +2305,31 @@ class MinimaxFrontierExplorer:
             # and was devalued by server backpropagation), orient margin on node_score:
             best_score = min(best_score, node_score)
 
+        use_entropy = (attacker_stm == 'w')
+
         if self.strategy == "target":
             target = self.target_score if self.target_score is not None else 1
             margin_tol = self.margin_cp if self.margin_cp > 0 else 0
 
             if stm == attacker_stm:
                 # Attacker (OR node): chooses its attack freely and strictly plays its
-                # single best move (best_move / max score).
+                # single best move (best_move / max score), breaking exact score ties
+                # by smallest proof entropy when available.
                 if is_pv and best_move:
                     bm_m = next((m for m in scored_moves if m['uci'] == best_move and m.get('status') == 'UNKNOWN'), None)
                     if bm_m:
-                        selected = [bm_m]
+                        tied = [
+                            m for m in scored_moves
+                            if m.get('status') == 'UNKNOWN' and m['score'] == bm_m['score']
+                        ]
+                        if use_entropy and len(tied) > 1:
+                            anchor = min(
+                                tied,
+                                key=lambda m: (self._move_entropy_bits(m), m.get('uci') != best_move),
+                            )
+                        else:
+                            anchor = bm_m
+                        selected = [anchor]
                     else:
                         bm_m = next((m for m in moves if m['uci'] == best_move), None)
                         selected = [bm_m] if bm_m else []
@@ -2293,11 +2339,18 @@ class MinimaxFrontierExplorer:
                         if m['score'] == best_score and m.get('status') == 'UNKNOWN'
                     ]
                     if best_candidates:
-                        anchor = None
-                        if best_move:
-                            anchor = next((m for m in best_candidates if m['uci'] == best_move), None)
-                        if anchor is None:
-                            anchor = best_candidates[0]
+                        if use_entropy:
+                            anchor = min(
+                                best_candidates,
+                                key=lambda m: (self._move_entropy_bits(m), m.get('uci') != best_move),
+                            )
+                        else:
+                            anchor = (
+                                next((m for m in best_candidates if m['uci'] == best_move), None)
+                                if best_move else None
+                            )
+                            if anchor is None:
+                                anchor = best_candidates[0]
                         selected = [anchor]
                     elif best_move:
                         selected = [m for m in scored_moves if m['uci'] == best_move][:1]
@@ -2320,7 +2373,9 @@ class MinimaxFrontierExplorer:
                         and m['score'] >= min_shortcut
                     ]
                     if vetoed_shortcuts:
-                        vetoed_shortcuts.sort(key=lambda m: m['score'], reverse=True)
+                        vetoed_shortcuts.sort(
+                            key=lambda m: (-m['score'], self._move_entropy_bits(m) if use_entropy else 0.0)
+                        )
                         selected.extend(vetoed_shortcuts)
             else:
                 # Defender (Black / AND node):
@@ -2401,6 +2456,49 @@ class MinimaxFrontierExplorer:
                 selected, overflow = _select_with_refill(unsolved, def_branch)
                 if overflow_out is not None and overflow:
                     overflow_out.extend(overflow)
+        elif self.strategy == "entropy":
+            # Proof-closing strategy restricted to known/scored (MultiPV) moves:
+            # - OR node (attacker): cheapest proof path (smallest entropy_bits).
+            # - AND node (defender): smallest open branches first (smallest entropy_bits).
+            candidates = [m for m in scored_moves if m.get('status') == 'UNKNOWN']
+            if stm == attacker_stm:
+                if candidates:
+                    if use_entropy:
+                        best_cand = min(
+                            candidates,
+                            key=lambda m: (
+                                self._move_entropy_bits(m),
+                                -m['score'],
+                                m.get('uci') != best_move,
+                            ),
+                        )
+                    else:
+                        best_cand = min(
+                            candidates,
+                            key=lambda m: (-m['score'], m.get('uci') != best_move),
+                        )
+                    selected = [best_cand]
+                else:
+                    selected = []
+            else:
+                if not candidates:
+                    return []
+                if use_entropy:
+                    candidates.sort(
+                        key=lambda m: (
+                            self._move_entropy_bits(m),
+                            m['score'],
+                            1 if m.get('borrowed', False) else 0,
+                        ),
+                    )
+                else:
+                    candidates.sort(
+                        key=lambda m: (m['score'], 1 if m.get('borrowed', False) else 0),
+                    )
+                def_branch = eff_def_branch if eff_def_branch > 0 else len(candidates)
+                selected, overflow = _select_with_refill(candidates, def_branch)
+                if overflow_out is not None and overflow:
+                    overflow_out.extend(overflow)
         else:
             # Default / Top-K
             selected = [
@@ -2408,10 +2506,10 @@ class MinimaxFrontierExplorer:
                 if m['score'] >= best_score - self.margin_cp and m.get('status') == 'UNKNOWN'
             ]
 
-        if not selected and best_move and not self.skip_zero_cp:
+        if not selected and best_move and not self.skip_zero_cp and self.strategy != "entropy":
             selected = [m for m in moves if m['uci'] == best_move]
 
-        if best_move and len(selected) > 1:
+        if best_move and len(selected) > 1 and self.strategy != "entropy":
             selected.sort(key=lambda m: (
                 m.get('uci') != best_move,
                 -(m.get('score') if m.get('score') is not None else -99999)
@@ -2534,7 +2632,7 @@ def run_cycle(
                     f"Task #{task_id} cancelled immediately ({cancel_st})!\n"
                 )
                 return
-            elif status == 'already-queued':
+            elif status in ('already-queued', 'moved-to-front'):
                 print(
                     f"     --> [IGNORED] Task #{task_id} running with {b_str} nodes "
                     f"(> {max_str}). Not tracking.\n"
@@ -2552,7 +2650,7 @@ def run_cycle(
         if status in ('queue-full-account', 'queue-full'):
             account_queue_full = True
             return
-        if status in ('queued', 'already-queued', 'already-requested', 'expanded'):
+        if status in ('queued', 'already-queued', 'moved-to-front', 'already-requested', 'expanded'):
             queued_count += 1
             tracked_tasks.append({
                 'fen': leaf.fen,
@@ -2718,12 +2816,12 @@ def run_cycle(
                                 print(f"     --> Status: {st} (already analyzed with {b_label} nodes)\n")
                             else:
                                 print(f"     --> Status: {st}\n")
-                        elif st in ('already-queued', 'already-requested'):
+                        elif st in ('already-queued', 'moved-to-front', 'already-requested'):
                             task_id = entry.get('task')
                             key = entry.get('key') or key_of(leaf.fen)
                             budget_nodes = entry.get('budget_nodes')
                             task_state = entry.get('task_state')
-                            if st == 'already-queued' and budget_nodes and budget_nodes > max_allowed_budget:
+                            if st in ('already-queued', 'moved-to-front') and budget_nodes and budget_nodes > max_allowed_budget:
                                 b_str = format_budget(budget_nodes)
                                 max_str = format_budget(max_allowed_budget)
                                 print(
@@ -3268,12 +3366,13 @@ def parse_arguments():
     )
     parser.add_argument(
         "--strategy",
-        choices=["target", "margin", "exact", "and_or"],
+        choices=["target", "margin", "exact", "and_or", "entropy"],
         default="target",
         help="Search strategy: 'target' (proof-frontier for target score, default), "
              "'margin' (all moves within margin-cp), "
              "'exact' (strict best values along principal variation), "
-             "'and_or' (attacker=OR, defender=AND)"
+             "'and_or' (attacker=OR, defender=AND), "
+             "'entropy' (close variations using entropy_bits on known/scored MultiPV moves)"
     )
     parser.add_argument(
         "--attacker",
@@ -3608,8 +3707,13 @@ def main():
     print("                     ATOMICDB MINIMAX QUEUE BOT                                 ")
     print("================================================================================")
     print(f" Server     : {args.server}")
-    margin_display = f"margin: {format_pawns(eff_margin_cp, signed=False)}" if eff_margin_cp > 0 else "strict best move"
-    print(f" Strategy   : {args.strategy.upper()} ({margin_display})")
+    if args.strategy == "entropy":
+        strategy_detail = "min H on OR & AND, scored moves only"
+    elif eff_margin_cp > 0:
+        strategy_detail = f"margin: {format_pawns(eff_margin_cp, signed=False)}"
+    else:
+        strategy_detail = "strict best move"
+    print(f" Strategy   : {args.strategy.upper()} ({strategy_detail})")
     if args.strategy == "target" and target_score is not None:
         print(f" Target     : {format_pawns(target_score)} for {attacker_name} ({target_desc})")
     print(f" Root FEN   : {effective_root_fen} ({stm_name} to move)")
@@ -3628,7 +3732,7 @@ def main():
         branching_str = "Unlimited"
     else:
         branching_str = str(eff_defender_branching)
-    if args.strategy in ("target", "and_or"):
+    if args.strategy in ("target", "and_or", "entropy"):
         print(f" Defender Br: {branching_str} max defensive tries per AND node")
     if args.strategy == "target":
         breaker_max_str = "Unlimited" if args.breaker_max_leaves == 0 else str(args.breaker_max_leaves)
@@ -3648,6 +3752,12 @@ def main():
         source_suffix = f" (via {auth_source})" if auth_source else ""
         print(f" Account    : {username}{source_suffix}")
     print("================================================================================\n")
+
+    if args.strategy == "entropy" and attacker_stm != "w":
+        logger.warning(
+            "AtomicDB entropy_bits is computed for the White campaign; "
+            "falling back to score ordering for Black attacker."
+        )
 
     explorer = MinimaxFrontierExplorer(
         client=client,
