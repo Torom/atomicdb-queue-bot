@@ -107,7 +107,7 @@ uv run atomic_minimax_queue.py --max-leaves 2 --dry-run
   ```
 
 - **`--strategy entropy` (Proof-Closing Search)**:
-  Aims to close winning variations using the server's `entropy_bits` estimate while staying strictly on known/scored (MultiPV) moves (ignoring completely unexplored `score is None` / `floor` moves). On both OR nodes (attacker) and AND nodes (defender), it prioritizes the unsolved moves with the **smallest `entropy_bits`** (closest to proof closure, up to `--defender-branching` on AND nodes) so small/near-solved side branches are closed first.
+  Aims to close winning variations using the server's `entropy_bits` estimate while staying strictly on known/scored (MultiPV) moves (ignoring completely unexplored `score is None` / `floor` moves). On OR nodes (attacker), it chooses the unsolved move with the smallest `entropy_bits` (cheapest proof path); on AND nodes (defender), it prioritizes the hardest/bottleneck unsolved defenses first (largest `entropy_bits`, up to `--defender-branching`).
   ```bash
   uv run atomic_minimax_queue.py --strategy entropy
   ```

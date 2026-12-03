@@ -1757,7 +1757,8 @@ class MinimaxFrontierExplorer:
                 visit_bonus = -min(move_visits, 50) * 2.0
                 score_bonus = -move_score / 10.0 if move_score is not None else 0.0
                 if self.strategy == "entropy" and attacker_stm == "w":
-                    tie_or_ent_cost = min(self._move_entropy_bits(m), 1000.0) * 0.5
+                    ent_val = min(self._move_entropy_bits(m), 1000.0) * 0.5
+                    tie_or_ent_cost = ent_val if stm == attacker_stm else -ent_val
                 else:
                     tie_or_ent_cost = visit_bonus + score_bonus
                 child_branch_depth = branch_depth if is_primary_pv else new_depth
@@ -2459,7 +2460,7 @@ class MinimaxFrontierExplorer:
         elif self.strategy == "entropy":
             # Proof-closing strategy restricted to known/scored (MultiPV) moves:
             # - OR node (attacker): cheapest proof path (smallest entropy_bits).
-            # - AND node (defender): smallest open branches first (smallest entropy_bits).
+            # - AND node (defender): bottleneck unsolved defense(s) first (largest entropy_bits).
             candidates = [m for m in scored_moves if m.get('status') == 'UNKNOWN']
             if stm == attacker_stm:
                 if candidates:
@@ -2488,12 +2489,14 @@ class MinimaxFrontierExplorer:
                         key=lambda m: (
                             self._move_entropy_bits(m),
                             m['score'],
-                            1 if m.get('borrowed', False) else 0,
+                            0 if m.get('borrowed', False) else 1,
                         ),
+                        reverse=True,
                     )
                 else:
                     candidates.sort(
-                        key=lambda m: (m['score'], 1 if m.get('borrowed', False) else 0),
+                        key=lambda m: (m['score'], 0 if m.get('borrowed', False) else 1),
+                        reverse=True,
                     )
                 def_branch = eff_def_branch if eff_def_branch > 0 else len(candidates)
                 selected, overflow = _select_with_refill(candidates, def_branch)
@@ -3708,7 +3711,7 @@ def main():
     print("================================================================================")
     print(f" Server     : {args.server}")
     if args.strategy == "entropy":
-        strategy_detail = "min H on OR & AND, scored moves only"
+        strategy_detail = "min H on OR, max H on AND, scored moves only"
     elif eff_margin_cp > 0:
         strategy_detail = f"margin: {format_pawns(eff_margin_cp, signed=False)}"
     else:
