@@ -36,36 +36,8 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import requests
 
-# Import chess.variant (with automatic virtual environment detection)
-try:
-    import chess
-    import chess.variant
-except ImportError:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    venv_site = os.path.join(script_dir, '.venv', 'lib', 'python3.14', 'site-packages')
-    if os.path.exists(venv_site):
-        sys.path.insert(0, venv_site)
-        import chess
-        import chess.variant
-    else:
-        # Search for other Python versions in .venv
-        venv_lib = os.path.join(script_dir, '.venv', 'lib')
-        found = False
-        if os.path.exists(venv_lib):
-            for py_dir in os.listdir(venv_lib):
-                cand = os.path.join(venv_lib, py_dir, 'site-packages')
-                if os.path.exists(cand):
-                    sys.path.insert(0, cand)
-                    try:
-                        import chess
-                        import chess.variant
-                        found = True
-                        break
-                    except ImportError:
-                        pass
-        if not found:
-            print("Error: 'chess' module not found. Please run 'pip install chess' or 'uv sync'.", file=sys.stderr)
-            sys.exit(1)
+import chess
+import chess.variant
 
 # Default Server URL
 DEFAULT_SERVER = "https://belzedar.duckdns.org/atomicdb"
@@ -476,32 +448,58 @@ class AtomicDBClient:
 
         return {'status': 'http_error', 'code': 503, 'reason': 'max retries exceeded'}
 
-    def my_queue(self) -> Optional[List[dict]]:
+    def my_queue_info(
+        self,
+        limit: int = 200,
+        offset: int = 0,
+        page: Optional[int] = None,
+    ) -> Optional[dict]:
         """
-        Retrieves the account's task list (POST /atomicdb/api/my-queue/).
-        Returns the list of tasks (found under 'tasks' in the server response).
+        Retrieves the account's queue summary and task slice (POST /atomicdb/api/my-queue/).
+        Returns the dict with `tasks`, `total_own`, `total_backed`, `page`,
+        `total_pages`, and `max_queue_tasks`, or None on error.
         """
         if not self.username or not self.password:
-            return []
+            return {
+                'tasks': [],
+                'total_own': 0,
+                'total_backed': 0,
+                'page': 1,
+                'total_pages': 0,
+                'max_queue_tasks': 0,
+            }
 
-        post_data = {
+        post_data: Dict[str, Any] = {
             'username': self.username,
-            'password': self.password
+            'password': self.password,
         }
+        if limit != 200:
+            post_data['limit'] = str(max(0, int(limit)))
+        if page is not None:
+            post_data['page'] = str(max(1, int(page)))
+        elif offset > 0:
+            post_data['offset'] = str(int(offset))
+
         self._rate_limit()
         url = f"{self.base_url}/api/my-queue/"
         try:
             resp = self.session.post(url, data=post_data, timeout=15)
             if resp.status_code == 200:
                 data = resp.json()
-                if isinstance(data, dict):
-                    if 'error' in data:
-                        logger.warning(f"my-queue reported error: {data['error']}")
-                        return None
-                    return data.get('tasks', [])
-                elif isinstance(data, list):
-                    return data
-                return []
+                if not isinstance(data, dict):
+                    logger.warning(f"Unexpected my-queue payload type: {type(data).__name__}")
+                    return None
+                if 'error' in data:
+                    logger.warning(f"my-queue reported error: {data['error']}")
+                    return None
+                return {
+                    'tasks': data.get('tasks', []),
+                    'total_own': int(data['total_own']),
+                    'total_backed': int(data['total_backed']),
+                    'page': int(data['page']),
+                    'total_pages': int(data['total_pages']),
+                    'max_queue_tasks': int(data['max_queue_tasks']),
+                }
             elif resp.status_code in (429, 503):
                 retry_after = int(resp.headers.get('Retry-After', '2'))
                 logger.warning(f"HTTP {resp.status_code} ({resp.reason}) on my-queue. Waiting {retry_after}s...")
@@ -513,6 +511,14 @@ class AtomicDBClient:
         except requests.RequestException as e:
             logger.warning(f"Could not retrieve 'my-queue' ({e}). Retrying in next interval...")
             return None
+
+    def my_queue(self) -> Optional[List[dict]]:
+        """
+        Retrieves the account's task list (POST /atomicdb/api/my-queue/).
+        Returns the list of tasks (found under 'tasks' in the server response).
+        """
+        info = self.my_queue_info()
+        return None if info is None else info['tasks']
 
     def my_workers_online(self) -> Optional[int]:
         """
@@ -3074,23 +3080,30 @@ def wait_for_completion(
 
         # --- PATH 1: Logged-in user (my-queue) ---
         if client.username and client.password:
-            user_queue = client.my_queue()
+            q_info = client.my_queue_info(limit=200)
 
             # On network/connection error: DO NOT abort, wait and retry!
-            if user_queue is None:
+            if q_info is None:
                 time.sleep(poll_interval)
                 continue
 
-            # my-queue was successfully queried and is empty ([]):
+            user_queue = q_info['tasks']
+            total_own = int(q_info['total_own'])
+            total_backed = int(q_info['total_backed'])
+
+            # my-queue was successfully queried and is empty:
             # All account tasks have finished!
-            if not user_queue:
+            if not user_queue and total_own == 0:
                 logger.info(f"All submitted tasks completed ({elapsed}s)")
                 return True
 
             leased = sum(1 for t in user_queue if t.get('state') == 'LEASED')
             pending = sum(1 for t in user_queue if t.get('state') == 'PENDING')
-            count_str = f"{len(user_queue)}+" if len(user_queue) >= 200 else str(len(user_queue))
-            first_tid = user_queue[0].get('task_id')
+            total_active = total_own + total_backed
+            count_str = str(total_active)
+            is_queue_capped = total_own > len(user_queue)
+            display_pending = max(pending, total_own - leased)
+            first_tid = user_queue[0].get('task_id') if user_queue else None
             extra = f" | Task #{first_tid}" if first_tid else ""
 
             # Match tasks in user_queue against tracked tasks from this batch:
@@ -3125,10 +3138,8 @@ def wait_for_completion(
             our_pending = sum(1 for t in our_in_queue if t.get('state') == 'PENDING')
             our_leased = sum(1 for t in our_in_queue if t.get('state') == 'LEASED')
 
-            is_queue_capped = (len(user_queue) >= 200)
-
             # Special case for 200+ capped queue:
-            # If the queue has 200+ tasks, any tracked task that hasn't even appeared
+            # If the queue has >200 tasks, any tracked task that hasn't even appeared
             # in the 200-task window yet is queued beyond position 200 (still waiting).
             # We don't need any extra API calls: unseen tasks are simply pending in line.
             if is_queue_capped:
@@ -3167,7 +3178,7 @@ def wait_for_completion(
                     )
                 return True
 
-            msg = f"[Waiting] {count_str} in my-queue ({leased} searching, {pending} queued{extra}) · {elapsed}s"
+            msg = f"[Waiting] {count_str} in my-queue ({leased} searching, {display_pending} queued{extra}) · {elapsed}s"
             if len(msg) > 98:
                 msg = msg[:95] + "..."
             if msg != last_status_msg:
@@ -3612,10 +3623,15 @@ def _wait_for_existing_user_queue(
     """If the user has active tasks in `my-queue`, waits for them and returns True."""
     if not (client.username and client.password):
         return False
-    user_tasks = client.my_queue()
-    if not user_tasks:
+    q_info = client.my_queue_info(limit=200)
+    if not q_info:
         return False
-    logger.info(log_msg.format(count=len(user_tasks)))
+    user_tasks = q_info['tasks']
+    total_own = int(q_info['total_own'])
+    total_backed = int(q_info['total_backed'])
+    if not user_tasks and total_own == 0:
+        return False
+    logger.info(log_msg.format(count=total_own + total_backed))
     wait_for_completion(
         client=client,
         tracked_tasks=[

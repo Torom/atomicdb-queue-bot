@@ -10,17 +10,16 @@ AtomicDB via `/api/request-children` (batched) and `/api/request` (singles).
 """
 
 import argparse
+from compression import zstd
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-import io
 import logging
 import multiprocessing
 import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, TextIO, Tuple
@@ -190,58 +189,15 @@ def discover_pgn_files(inputs: Iterable[str], recursive: bool = True) -> List[Pa
 @contextmanager
 def open_pgn_text(path: Path) -> Iterator[TextIO]:
     """
-    Opens a `.pgn` or `.pgn.zst` file as a UTF-8 text stream.
-    Uses Python 3.14+ stdlib `compression.zstd` first, falling back to `zstandard`
-    or `zstd -dc` subprocess streaming.
+    Opens a `.pgn` or `.pgn.zst` file as a UTF-8 text stream
+    using Python 3.15 stdlib `compression.zstd` for `.zst` archives.
     """
-    is_zst = path.name.lower().endswith(".zst")
-    if not is_zst:
+    if path.name.lower().endswith(".zst"):
+        with zstd.open(path, "rt", encoding="utf-8", errors="replace") as f:
+            yield f
+    else:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             yield f
-        return
-
-    try:
-        import compression.zstd as std_zstd  # type: ignore[import-not-found]
-        with std_zstd.open(path, "rt", encoding="utf-8", errors="replace") as f:
-            yield f
-        return
-    except ImportError:
-        pass
-
-    try:
-        import zstandard  # type: ignore[import-not-found]
-        with zstandard.open(path, "rt", encoding="utf-8", errors="replace") as f:
-            yield f
-        return
-    except ImportError:
-        pass
-
-    proc = subprocess.Popen(
-        ["zstd", "-dc", str(path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if proc.stdout is None:
-        proc.kill()
-        proc.wait()
-        raise RuntimeError(f"Failed to open stdout pipe for zstd on {path}")
-    wrapper = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace")
-    try:
-        yield wrapper
-    finally:
-        try:
-            wrapper.close()
-        except Exception:
-            pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        if proc.stderr is not None:
-            proc.stderr.close()
 
 
 class KnownDoneCache:
@@ -853,8 +809,6 @@ def _move_already_analyzed(move_entry: Optional[dict], budget: int) -> Tuple[boo
         searched = move_entry.get("searched_nodes")
         if searched is not None and searched >= budget:
             return True, st, int(searched)
-        if searched is None and budget <= DEFAULT_BUDGET:
-            return True, st, DEFAULT_BUDGET
     return False, st, 0
 
 
@@ -869,8 +823,6 @@ def _node_already_analyzed(node_data: Optional[dict], budget: int) -> Tuple[bool
         nodes = node_data.get("nodes")
         if nodes is not None and nodes >= budget:
             return True, st, int(nodes)
-        if nodes is None and budget <= DEFAULT_BUDGET:
-            return True, st, DEFAULT_BUDGET
     return False, st, 0
 
 
@@ -912,16 +864,20 @@ def _wait_for_queue_space(
 
     logger.info(f"Account queue is full. Polling my-queue every {poll_interval}s for space...")
     while True:
-        user_queue = client.my_queue()
-        if user_queue is None:
+        q_info = client.my_queue_info(limit=0)
+        if q_info is None:
             time.sleep(poll_interval)
             continue
-        pending = sum(1 for item in user_queue if item.get("state") == "PENDING")
-        # Wait until pending queue clearly drops below the capped window
-        if len(user_queue) < 180 and pending <= 32:
-            logger.info(f"Queue space available ({len(user_queue)} in my-queue, {pending} pending). Resuming...")
+        total_own = int(q_info["total_own"])
+        max_cap = int(q_info["max_queue_tasks"])
+        resume_margin = min(200, max(64, max_cap // 100))
+        if max_cap <= 64:
+            resume_margin = min(resume_margin, max(1, max_cap // 4))
+        target_level = max_cap - resume_margin
+        if total_own <= target_level:
+            logger.info(f"Queue space available ({total_own}/{max_cap} in my-queue). Resuming...")
             return True
-        logger.info(f"[Waiting] {len(user_queue)} in my-queue ({pending} pending)...")
+        logger.info(f"[Waiting] {total_own}/{max_cap} in my-queue (waiting for <= {target_level})...")
         time.sleep(poll_interval)
 
 

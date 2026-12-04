@@ -10,7 +10,7 @@ Streams individual `.pgn` / `.pgn.zst` files or entire directory trees, filters 
 
 ### How It Works & Efficiency Features
 
-1. **Tag-Filtered Streaming PGN Reader**: Uses fast string-based tag parsing (`_iter_pgn_records`), retains only the PGN headers needed for active filters, and discards movetext of rejected games before building move lists. Supports Python 3.14+ stdlib `compression.zstd`, `zstandard`, or `zstd -dc` streaming.
+1. **Tag-Filtered Streaming PGN Reader**: Uses fast string-based tag parsing (`_iter_pgn_records`), retains only the PGN headers needed for active filters, and discards movetext of rejected games before building move lists. Uses Python 3.15 stdlib `compression.zstd` for `.pgn.zst` streaming.
 2. **Bounded Transition Cache & Lazy `AtomicBoard` Replay**: Caches `(parent_fen, san)` transitions (up to `200,000` entries per worker) together with canonical FENs, UCI moves, and piece counts, and defers `generate_legal_moves()` terminal checks to the final replayed ply. Corrupt games (illegal SANs or moves continuing after king explosions / checkmate, e.g. early 2015 Lichess Atomic data) are cleanly discarded.
 3. **Parallel Directory Scanning (`--workers`)**: Automatically distributes multiple files across worker processes via `ProcessPoolExecutor` and merges position counts and parent edges deterministically in file order.
 4. **Persistent SQLite Cache (`.atomicdb_pgn_cache.sqlite`)**: Records proven positions and positions analyzed at or above the requested node budget locally, skipping known positions with zero HTTP requests across runs.
